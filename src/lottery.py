@@ -82,3 +82,45 @@ def betting_margin(odds):
     overround = implied.sum() - 1
     fair = implied / implied.sum()
     return implied, overround, fair
+
+
+# ---------- Part 4: prize-structure optimisation (linear programme) ----------
+from scipy.optimize import linprog
+
+
+def optimise_prizes(cvar_limit, rtp_cap=0.55, min_match3=10, tickets=2_000_000,
+                    n_scen=5_000, alpha=0.99, seed=0):
+    """Maximise the match-5 prize subject to an RTP cap, prize ordering and a CVaR limit.
+
+    The CVaR of the fixed-prize payout per draw is linearised with the
+    Rockafellar-Uryasev formulation over simulated scenarios.
+    Returns the scipy result; res.x[:3] are the prizes (x3, x4, x5), res.x[3] is the VaR.
+    """
+    p3, p4, p5, p6 = (match_probability(k) for k in (3, 4, 5, 6))
+    rng = np.random.default_rng(seed)
+    probs = [p3, p4, p5, 1 - p3 - p4 - p5]
+    W = rng.multinomial(tickets, probs, size=n_scen)[:, :3].astype(float)   # winners per tier
+    S = n_scen
+    n = 4 + S                                    # variables: x3, x4, x5, t, u_1..u_S
+    c = np.zeros(n)
+    c[2] = -1.0                                  # linprog minimises, so minimise -x5
+
+    rows, rhs = [], []
+    r = np.zeros(n); r[:3] = [p3, p4, p5]
+    rows.append(r); rhs.append(rtp_cap * TICKET_PRICE - p6 * JACKPOT_BASE)   # RTP cap
+    r = np.zeros(n); r[0], r[1] = 2, -1
+    rows.append(r); rhs.append(0)                                           # x4 >= 2 x3
+    r = np.zeros(n); r[1], r[2] = 5, -1
+    rows.append(r); rhs.append(0)                                           # x5 >= 5 x4
+    r = np.zeros(n); r[3] = 1; r[4:] = 1 / ((1 - alpha) * S)
+    rows.append(r); rhs.append(cvar_limit)                                  # CVaR limit
+
+    B = np.zeros((S, n))                         # W_s x - t - u_s <= 0 for every scenario
+    B[:, :3] = W
+    B[:, 3] = -1
+    B[np.arange(S), 4 + np.arange(S)] = -1
+
+    A_ub = np.vstack([np.array(rows), B])
+    b_ub = np.concatenate([rhs, np.zeros(S)])
+    bounds = [(min_match3, None), (0, None), (0, None), (None, None)] + [(0, None)] * S
+    return linprog(c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs")
